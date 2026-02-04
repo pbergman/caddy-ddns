@@ -1,6 +1,7 @@
 package dyndns_handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -64,6 +65,7 @@ func (h *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request,
 	}
 
 	var queue = make([]*job, 0)
+	var ctx = context.WithValue(request.Context(), "nottl", true)
 
 	for idx, items := range h.makeChangeLists(hosts, ip, zones, &results) {
 
@@ -78,13 +80,13 @@ func (h *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request,
 
 		queue = append(queue, work)
 
-		go func(job *job) {
+		go func(job *job, ctx context.Context) {
 			defer lock.Unlock()
 			for zone, records := range items {
-				job.result[zone], job.errors[zone] = job.provider.SetRecords(request.Context(), zone, records)
+				job.result[zone], job.errors[zone] = job.provider.SetRecords(ctx, zone, records)
 			}
 
-		}(work)
+		}(work, ctx)
 	}
 
 	lock.Wait()
