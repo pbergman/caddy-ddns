@@ -7,12 +7,15 @@ import (
 	"net/netip"
 	"reflect"
 	"strings"
+	"unsafe"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/caddyserver/caddy/v2/modules/caddytls"
+	"github.com/caddyserver/certmagic"
 	"github.com/libdns/libdns"
 	"go.uber.org/zap"
 )
@@ -20,7 +23,7 @@ import (
 type Handler struct {
 
 	// The provider configurations with which will be used
-	// to update records incoming reqeust.
+	// to update records incoming request.
 	ProvidersRaw []json.RawMessage `json:"providers,omitempty" caddy:"namespace=dns.providers inline_key=name"`
 
 	// List of trusted remotes which will be used to determine
@@ -51,7 +54,7 @@ type Handler struct {
 }
 
 func init() {
-	httpcaddyfile.RegisterHandlerDirective("ddns", parseCaddyfile)
+	httpcaddyfile.RegisterDirective("ddns", parseCaddyfileDirective)
 	httpcaddyfile.RegisterDirectiveOrder("ddns", "after", "route")
 	caddy.RegisterModule(Handler{})
 }
@@ -69,9 +72,187 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		h.providers = make([]Provider, 0)
 	}
 
-	if len(h.ProvidersRaw) == 0 {
+	if len(h.ProvidersRaw) > 0 {
+		if err := h.provisionProvidersDirective(ctx); err != nil {
+			return err
+		}
+	}
+
+	if err := h.provisionProvidersFromApp(ctx); err != nil {
+		return err
+	}
+
+	if 0 == len(h.providers) {
 		return fmt.Errorf("no DNS providers defined")
 	}
+
+	h.logger = ctx.Logger()
+
+	return nil
+}
+
+func (h *Handler) getTLSApp(ctx caddy.Context) (*caddytls.TLS, error) {
+	app, err := ctx.AppIfConfigured("tls")
+
+	if err != nil {
+		return nil, err
+	}
+
+	if app == nil {
+		return nil, nil
+	}
+
+	if x, ok := app.(*caddytls.TLS); ok {
+		return x, nil
+	}
+
+	return nil, fmt.Errorf("tls app has unexpected type %T", app)
+}
+
+func (h *Handler) getDefaultBaseProvider(app *caddytls.TLS) BaseProvider {
+
+	var (
+		value = reflect.ValueOf(app).Elem()
+		field = value.FieldByName("dns")
+	)
+
+	if field.IsValid() && !field.IsNil() {
+
+		var provider = reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Interface()
+
+		if object, ok := provider.(BaseProvider); ok {
+			return object
+		}
+	}
+
+	return nil
+}
+
+func (h *Handler) provisionProvidersFromApp(ctx caddy.Context) error {
+
+	app, err := h.getTLSApp(ctx)
+
+	if err != nil || app == nil {
+		return err
+	}
+
+	var (
+		handled  = make(map[any]bool)
+		wrapped  = make(map[any]*StaticZonesProvider)
+		zones    = make(map[any]map[string]bool)
+		register = func(base BaseProvider, subjects []string) {
+
+			if base == nil {
+				return
+			}
+
+			// Provider already implements full Provider (including libdns.ZoneLister)
+			if full, ok := base.(Provider); ok {
+
+				if _, exists := handled[full]; !exists {
+					h.providers, handled[full] = append(h.providers, full), true
+				}
+
+				return
+			}
+
+			if len(subjects) == 0 {
+				return
+			}
+
+			// BaseProvider lacks ZoneLister -> wrap in StaticZonesProvider and accumulate zones
+			wrapper, exists := wrapped[base]
+
+			if !exists {
+
+				wrapper = &StaticZonesProvider{
+					provider: base,
+					zones:    make([]libdns.Zone, 0),
+				}
+
+				wrapped[base], zones[base], h.providers = wrapper, make(map[string]bool), append(h.providers, wrapper)
+			}
+
+			for _, subj := range subjects {
+
+				name := strings.ToLower(strings.TrimPrefix(subj, "*."))
+
+				if name != "" && !zones[base][name] {
+					wrapper.zones, zones[base][name] = append(wrapper.zones, libdns.Zone{Name: name}), true
+				}
+			}
+		}
+	)
+
+	for _, existing := range h.providers {
+		handled[existing] = true
+
+		if x, ok := existing.(*StaticZonesProvider); ok {
+
+			wrapped[x.provider], zones[x.provider] = x, make(map[string]bool)
+
+			for _, z := range x.zones {
+				zones[x.provider][strings.ToLower(z.Name)] = true
+			}
+		}
+	}
+
+	var (
+		defaultProvider = h.getDefaultBaseProvider(app)
+		defaultSubjects = make([]string, 0)
+	)
+
+	if app.Automation != nil {
+		for _, policy := range app.Automation.Policies {
+
+			var (
+				subjects   = policy.Subjects()
+				registered = false
+			)
+
+			for _, issuer := range policy.Issuers {
+				acme, ok := issuer.(*caddytls.ACMEIssuer)
+
+				if !ok || acme.Challenges == nil || acme.Challenges.DNS == nil {
+					continue
+				}
+
+				var (
+					config = reflect.ValueOf(acme.Challenges.DNS).Elem()
+					field  = config.FieldByName("solver")
+				)
+
+				if !field.IsValid() || field.IsNil() {
+					continue
+				}
+
+				solver, ok := reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Interface().(*certmagic.DNS01Solver)
+
+				if !ok || solver.DNSProvider == nil {
+					continue
+				}
+
+				if base, ok := solver.DNSProvider.(BaseProvider); ok {
+					registered = true
+					register(base, subjects)
+				}
+			}
+
+			// If this policy relies on the global `tls.dns` provider, collect its subjects for globalBase
+			if false == registered && defaultProvider != nil {
+				defaultSubjects = append(defaultSubjects, subjects...)
+			}
+		}
+	}
+
+	if defaultProvider != nil {
+		register(defaultProvider, defaultSubjects)
+	}
+
+	return nil
+}
+
+func (h *Handler) provisionProvidersDirective(ctx caddy.Context) error {
 
 	val, err := ctx.LoadModule(h, "ProvidersRaw")
 
@@ -129,19 +310,29 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		h.providers = append(h.providers, value.Interface().(Provider))
 	}
 
-	h.logger = ctx.Logger()
-
 	return nil
 }
 
-func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
+func parseCaddyfileDirective(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error) {
+	matcherSet, ok, err := h.MatcherToken()
+
+	if err != nil {
+		return nil, err
+	}
+
 	var handler = new(Handler)
 
 	if err := handler.UnmarshalCaddyfile(h.Dispenser); err != nil {
 		return nil, err
 	}
 
-	return handler, nil
+	if !ok {
+		matcherSet = caddy.ModuleMap{
+			"path": h.JSON(caddyhttp.MatchPath{"/nic/update"}),
+		}
+	}
+
+	return h.NewRoute(matcherSet, handler), nil
 }
 
 // UnmarshalCaddyfile sets up the handler from Caddyfile tokens. Syntax:
@@ -211,7 +402,10 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 				h.Users[name] = passwd
 			}
+		default:
+			return d.Errf("unrecognized subdirective '%s'", d.Val())
 		}
+
 	}
 
 	return nil
@@ -221,7 +415,9 @@ func ProviderName(module caddy.Module) string {
 	var name = module.CaddyModule().ID.Name()
 
 	if v, ok := module.(*StaticZonesProvider); ok {
-		name += "(" + v.provider.(caddy.Module).CaddyModule().ID.Name() + ")"
+		if inner, ok := v.provider.(caddy.Module); ok {
+			name += "(" + inner.CaddyModule().ID.Name() + ")"
+		}
 	}
 
 	return module.CaddyModule().ID.Namespace() + "." + name
