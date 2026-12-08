@@ -76,10 +76,10 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		if err := h.provisionProvidersDirective(ctx); err != nil {
 			return err
 		}
-	}
-
-	if err := h.provisionProvidersFromApp(ctx); err != nil {
-		return err
+	} else {
+		if err := h.provisionProvidersFromApp(ctx); err != nil {
+			return err
+		}
 	}
 
 	if 0 == len(h.providers) {
@@ -157,6 +157,10 @@ func (h *Handler) provisionProvidersFromApp(ctx caddy.Context) error {
 			}
 
 			if len(subjects) == 0 {
+				ctx.Logger().Warn(
+					"skipping DNS provider from tls app because it does not implement libdns.ZoneLister and no TLS policy subjects were found; configure providers with ddns.static_zones explicitly",
+					zap.String("provider", ProviderName(base.(caddy.Module))),
+				)
 				return
 			}
 
@@ -183,19 +187,6 @@ func (h *Handler) provisionProvidersFromApp(ctx caddy.Context) error {
 			}
 		}
 	)
-
-	for _, existing := range h.providers {
-		handled[existing] = true
-
-		if x, ok := existing.(*StaticZonesProvider); ok {
-
-			wrapped[x.provider], zones[x.provider] = x, make(map[string]bool)
-
-			for _, z := range x.zones {
-				zones[x.provider][strings.ToLower(z.Name)] = true
-			}
-		}
-	}
 
 	var (
 		defaultProvider = h.getDefaultBaseProvider(app)
@@ -338,7 +329,7 @@ func parseCaddyfileDirective(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValu
 // UnmarshalCaddyfile sets up the handler from Caddyfile tokens. Syntax:
 //
 //	ddns {
-//	    provider 	{
+//	    providers	{
 //	    	<name> ...
 //		}
 //		no_local_ip
