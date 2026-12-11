@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"reflect"
 	"strings"
-	"unsafe"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -15,7 +14,6 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
-	"github.com/caddyserver/certmagic"
 	"github.com/libdns/libdns"
 	"go.uber.org/zap"
 )
@@ -55,7 +53,7 @@ type Handler struct {
 
 func init() {
 	httpcaddyfile.RegisterDirective("ddns", parseCaddyfileDirective)
-	httpcaddyfile.RegisterDirectiveOrder("ddns", "after", "route")
+	httpcaddyfile.RegisterDirectiveOrder("ddns", httpcaddyfile.After, "route")
 	caddy.RegisterModule(Handler{})
 }
 
@@ -109,135 +107,35 @@ func (h *Handler) getTLSApp(ctx caddy.Context) (*caddytls.TLS, error) {
 	return nil, fmt.Errorf("tls app has unexpected type %T", app)
 }
 
-func (h *Handler) getDefaultBaseProvider(app *caddytls.TLS) BaseProvider {
-
-	var (
-		value = reflect.ValueOf(app).Elem()
-		field = value.FieldByName("dns")
-	)
-
-	if field.IsValid() && !field.IsNil() {
-
-		var provider = reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Interface()
-
-		if object, ok := provider.(BaseProvider); ok {
-			return object
-		}
-	}
-
-	return nil
-}
-
 func (h *Handler) provisionProvidersFromApp(ctx caddy.Context) error {
 
 	app, err := h.getTLSApp(ctx)
 
-	if err != nil || app == nil {
+	if nil != err || nil == app {
 		return err
 	}
 
 	var (
-		handled  = make(map[any]bool)
-		wrapped  = make(map[any]*StaticZonesProvider)
-		zones    = make(map[any]map[string]bool)
-		register = func(base BaseProvider, subjects []string) {
-
-			if base == nil {
-				return
-			}
-
-			// Provider already implements full Provider (including libdns.ZoneLister)
-			if full, ok := base.(Provider); ok {
-
-				if _, exists := handled[full]; !exists {
-					h.providers, handled[full] = append(h.providers, full), true
-				}
-
-				return
-			}
-
-			if len(subjects) == 0 {
-				ctx.Logger().Warn(
-					"skipping DNS provider from tls app because it does not implement libdns.ZoneLister and no TLS policy subjects were found; configure providers with ddns.static_zones explicitly",
-					zap.String("provider", ProviderName(base.(caddy.Module))),
-				)
-				return
-			}
-
-			// BaseProvider lacks ZoneLister -> wrap in StaticZonesProvider and accumulate zones
-			wrapper, exists := wrapped[base]
-
-			if !exists {
-
-				wrapper = &StaticZonesProvider{
-					provider: base,
-					zones:    make([]libdns.Zone, 0),
-				}
-
-				wrapped[base], zones[base], h.providers = wrapper, make(map[string]bool), append(h.providers, wrapper)
-			}
-
-			for _, subj := range subjects {
-
-				name := strings.ToLower(strings.TrimPrefix(subj, "*."))
-
-				if name != "" && !zones[base][name] {
-					wrapper.zones, zones[base][name] = append(wrapper.zones, libdns.Zone{Name: name}), true
-				}
-			}
-		}
+		registry        = newProviderRegistry(ctx.Logger(), &h.providers)
+		defaultProvider = GetGlobalProvider(app)
+		defaultSubjects []string
 	)
 
-	var (
-		defaultProvider = h.getDefaultBaseProvider(app)
-		defaultSubjects = make([]string, 0)
-	)
-
-	if app.Automation != nil {
-		for _, policy := range app.Automation.Policies {
-
-			var (
-				subjects   = policy.Subjects()
-				registered = false
-			)
-
-			for _, issuer := range policy.Issuers {
-				acme, ok := issuer.(*caddytls.ACMEIssuer)
-
-				if !ok || acme.Challenges == nil || acme.Challenges.DNS == nil {
-					continue
-				}
-
-				var (
-					config = reflect.ValueOf(acme.Challenges.DNS).Elem()
-					field  = config.FieldByName("solver")
-				)
-
-				if !field.IsValid() || field.IsNil() {
-					continue
-				}
-
-				solver, ok := reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Interface().(*certmagic.DNS01Solver)
-
-				if !ok || solver.DNSProvider == nil {
-					continue
-				}
-
-				if base, ok := solver.DNSProvider.(BaseProvider); ok {
-					registered = true
-					register(base, subjects)
-				}
-			}
-
-			// If this policy relies on the global `tls.dns` provider, collect its subjects for globalBase
-			if false == registered && defaultProvider != nil {
+	for subjects, providers := range GetProvidersFromAutomation(app) {
+		if 0 == len(providers) {
+			if nil != defaultProvider {
 				defaultSubjects = append(defaultSubjects, subjects...)
 			}
+			continue
+		}
+
+		for _, base := range providers {
+			registry.register(base, subjects)
 		}
 	}
 
-	if defaultProvider != nil {
-		register(defaultProvider, defaultSubjects)
+	if nil != defaultProvider {
+		registry.register(defaultProvider, defaultSubjects)
 	}
 
 	return nil
